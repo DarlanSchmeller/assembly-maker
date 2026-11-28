@@ -28,7 +28,7 @@ class WeightValidationService
             'deviation' => $deviation,
             'result' => $result,
             'rejection_reason' => $reason,
-            'is_simulated' => $reading->is_simulated,
+            'is_simulated' => (bool) ($reading->is_simulated ?? false),
             'validated_at' => now(),
         ]);
     }

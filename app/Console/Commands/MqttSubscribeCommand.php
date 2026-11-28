@@ -2,7 +2,11 @@
 
 namespace App\Console\Commands;
 
+use App\Events\ProductionCompleted;
 use App\Events\TelemetryReceived;
+use App\Models\Alert;
+use App\Models\Product;
+use App\Models\Production;
 use App\Models\SensorReading;
 use App\Models\Step;
 use App\Models\Workstation;
@@ -11,6 +15,7 @@ use App\Services\WeightValidationService;
 use Exception;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use PhpMqtt\Client\Facades\MQTT;
 
 class MqttSubscribeCommand extends Command
@@ -76,6 +81,7 @@ class MqttSubscribeCommand extends Command
                     'value' => $weight,
                     'unit' => 'g',
                     'is_stable' => $payload['stable'] ?? true,
+                    'is_simulated' => false,
                     'raw_payload' => $payload,
                     'mqtt_topic' => $topic,
                     'measured_at' => now(),
@@ -84,12 +90,39 @@ class MqttSubscribeCommand extends Command
                 // If there's an active step requiring validation for this station...
                 // Mocking Step for prototype
                 $step = Step::where('workstation_id', $station->id)->where('requires_weight_validation', true)->first();
+                $validation = null;
                 if ($step) {
-                    $validationService->validate($reading, $step);
+                    $validation = $validationService->validate($reading, $step);
                 }
 
                 // Fire an event to update the frontend
-                event(new TelemetryReceived($reading));
+                event(new TelemetryReceived($reading, $validation, $stationCode));
+
+                if ($validation && $validation->result === 'rejected') {
+                    Alert::create([
+                        'workstation_id' => $station->id,
+                        'type' => 'weight_out_of_range',
+                        'severity' => 'warning',
+                        'title' => "Desvio de peso na {$station->name}",
+                        'description' => "Peso medido: {$reading->value}g. Tolerância esperada: {$step->expected_weight_grams}g (±{$step->weight_tolerance_grams}g).",
+                        'is_active' => true,
+                    ]);
+                }
+
+                if ($validation && $validation->result === 'approved') {
+                    $product = Product::first();
+                    $prod = Production::create([
+                        'product_id' => $product ? $product->id : 1,
+                        'production_lines_id' => $station->production_line_id ?? 1,
+                        'tracking_code' => 'IOT-'.strtoupper(Str::random(8)),
+                        'status' => 'completed',
+                        'start' => now()->subSeconds(rand(45, 120)),
+                        'end' => now(),
+                    ]);
+                    $validation->update(['production_id' => $prod->id]);
+                    $time = $prod->end->diffInSeconds($prod->start);
+                    event(new ProductionCompleted($prod, $time));
+                }
             }
         }
     }
